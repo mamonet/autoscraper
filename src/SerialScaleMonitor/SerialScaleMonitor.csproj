@@ -1,0 +1,22 @@
+<!-- src/SerialScaleMonitor/SerialScaleMonitor.csproj -->
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>12.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>SerialScaleMonitor</RootNamespace>
+    <AssemblyName>SerialScaleMonitor</AssemblyName>
+    <!-- public API is documented; keep the warning on so undocumented members show up -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <AnalysisLevel>latest</AnalysisLevel>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- SerialPort is out-of-band since .NET Core; the package is required even on net8.0 -->
+    <PackageReference Include="System.IO.Ports" Version="8.0.0" />
+  </ItemGroup>
+
+</Project>
