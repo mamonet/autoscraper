@@ -18,6 +18,14 @@ namespace SerialScaleMonitor;
 /// Status bytes are transmitted with bit 5 set so the whole frame stays printable; the parser masks
 /// the low bits and only sanity-checks the printable range.
 /// </summary>
+// FIX (was in v1): resynchronisation after a garbled frame consumed exactly one byte per call and
+// re-entered TryParse mid-frame. A weight digit that happens to be 0x02 then looked like a new STX,
+// so the parser could lock onto a false boundary and mis-frame every subsequent frame - garbage in,
+// garbage out, indefinitely, with no way back to the real boundary.
+// Now: if the buffer does not start at STX, hunt for the next STX and drop everything before it in
+// one step. A frame is validated end to end - full length present, CR terminator in place, status
+// bytes printable, digit fields well formed - before any part of it is accepted, and a frame that
+// fails validation is skipped by resuming the hunt *past* its own STX rather than one byte in.
 public sealed class ContinuousAsciiProtocol : IScaleProtocol
 {
     /// <summary>Start of a frame.</summary>
@@ -68,32 +76,32 @@ public sealed class ContinuousAsciiProtocol : IScaleProtocol
         if (buffer.IsEmpty)
             return false;
 
+        // Leading junk: drop straight to the next candidate boundary, not one byte at a time.
         if (buffer[0] != Stx)
         {
-            // Not at a frame boundary. Step forward and try again on the next call.
-            consumed = 1;
+            int stx = buffer.IndexOf(Stx);
+            consumed = stx < 0 ? buffer.Length : stx;
             return false;
         }
 
         if (buffer.Length < FrameLength)
-            return false; // partial frame, keep it
+            return false; // partial frame at a real boundary, keep every byte
 
         var frame = buffer[..FrameLength];
 
-        if (frame[FrameLength - 1] != Cr)
+        // Whole-frame validation before anything is accepted: terminator first, then contents.
+        if (frame[FrameLength - 1] == Cr && TryDecode(frame, out weight))
         {
-            consumed = 1;
-            return false;
+            consumed = FrameLength;
+            return true;
         }
 
-        if (!TryDecode(frame, out weight))
-        {
-            consumed = 1;
-            return false;
-        }
-
-        consumed = FrameLength;
-        return true;
+        // Bad frame. Resume the hunt after this STX so we cannot re-parse the same false boundary,
+        // and drop everything up to the next one in a single step.
+        int next = buffer[1..].IndexOf(Stx);
+        consumed = next < 0 ? buffer.Length : next + 1;
+        weight = Weight.Empty;
+        return false;
     }
 
     private bool TryDecode(ReadOnlySpan<byte> frame, out Weight weight)
@@ -118,6 +126,10 @@ public sealed class ContinuousAsciiProtocol : IScaleProtocol
             return false;
 
         if (!TryReadDigits(frame.Slice(WeightFieldOffset, NumericFieldLength), out long raw))
+            return false;
+
+        // Tare field is not used, but a malformed one means the frame is not trustworthy.
+        if (!TryReadDigits(frame.Slice(WeightFieldOffset + NumericFieldLength, NumericFieldLength), out _))
             return false;
 
         decimal value = raw / Scale[decimals];
