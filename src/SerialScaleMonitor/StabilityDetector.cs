@@ -7,29 +7,35 @@ namespace SerialScaleMonitor;
 /// Two paths, and the first one wins whenever it exists:
 /// 1. The indicator's own motion bit. It comes from the firmware watching its load cell counts and is
 ///    strictly better than anything inferable from the serial stream.
-/// 2. Fallback for protocols with no motion bit: N consecutive readings that agree within a tolerance.
+/// 2. Fallback for protocols with no motion bit: the last N readings must all fit inside a tolerance
+///    band, measured as the spread across the whole window.
 ///
 /// Not thread-safe. Owned by the reader thread.
 /// </summary>
+// FIX (was in v1): the fallback compared each reading only to its immediate predecessor. A slow drift -
+// a load creeping on, a warming load cell, liquid still filling - moves less than the tolerance per
+// frame, so every consecutive pair "agreed" and the detector reported stable while the weight was
+// visibly climbing. Now the window's own min/max spread is tested, so a drift that accumulates past
+// the tolerance across the window keeps the reading unstable no matter how gentle each step is.
 public sealed class StabilityDetector
 {
     private readonly int _window;
     private readonly decimal _tolerance;
-
-    private decimal _previous;
+    private readonly decimal[] _samples; // circular buffer of the last _window readings
+    private int _next;
+    private int _count;
     private WeightUnit _unit;
-    private int _agreeing;
-    private bool _hasPrevious;
 
     /// <summary>Creates a detector.</summary>
-    /// <param name="window">Consecutive agreeing readings required by the fallback path.</param>
-    /// <param name="tolerance">Maximum difference still counted as agreement, in the reading's unit.</param>
+    /// <param name="window">Number of recent readings the spread is measured over.</param>
+    /// <param name="tolerance">Maximum spread across that window still counted as stable, in the reading's unit.</param>
     public StabilityDetector(int window, decimal tolerance)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(window, 2);
         ArgumentOutOfRangeException.ThrowIfNegative(tolerance);
         _window = window;
         _tolerance = tolerance;
+        _samples = new decimal[window];
     }
 
     /// <summary>Creates a detector from options.</summary>
@@ -43,9 +49,8 @@ public sealed class StabilityDetector
     /// <summary>Forgets history. Called on reconnect so a pre-drop reading cannot vouch for a post-drop one.</summary>
     public void Reset()
     {
-        _hasPrevious = false;
-        _agreeing = 0;
-        _previous = 0m;
+        _next = 0;
+        _count = 0;
         IsStable = false;
     }
 
@@ -63,35 +68,33 @@ public sealed class StabilityDetector
         if (protocolReportsStability)
         {
             IsStable = reading.IsStable;
-            _previous = reading.Value;
-            _unit = reading.Unit;
-            _hasPrevious = true;
             return reading;
         }
 
-        // A unit change invalidates the comparison; tolerance is expressed in the reading's own unit.
-        if (_hasPrevious && _unit != reading.Unit)
+        // A unit change invalidates the window; tolerance is expressed in the reading's own unit.
+        if (_count > 0 && _unit != reading.Unit)
             Reset();
-
-        if (!_hasPrevious)
-        {
-            _previous = reading.Value;
-            _unit = reading.Unit;
-            _hasPrevious = true;
-            _agreeing = 1;
-            IsStable = false;
-            return reading.WithStability(false);
-        }
-
-        decimal delta = Math.Abs(reading.Value - _previous);
-        if (delta <= _tolerance)
-            _agreeing++;
-        else
-            _agreeing = 1;
-
-        _previous = reading.Value;
         _unit = reading.Unit;
-        IsStable = _agreeing >= _window;
+
+        _samples[_next] = reading.Value;
+        _next = (_next + 1) % _window;
+        if (_count < _window)
+            _count++;
+
+        IsStable = _count >= _window && Spread() <= _tolerance;
         return reading.WithStability(IsStable);
+    }
+
+    /// <summary>Max minus min over the filled part of the window. Window is a handful of entries, so a linear scan is fine.</summary>
+    private decimal Spread()
+    {
+        decimal min = _samples[0], max = _samples[0];
+        for (int i = 1; i < _count; i++)
+        {
+            decimal v = _samples[i];
+            if (v < min) min = v;
+            if (v > max) max = v;
+        }
+        return max - min;
     }
 }
