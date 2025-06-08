@@ -8,6 +8,11 @@ namespace SerialScaleMonitor;
 /// <see cref="CurrentWeight"/> is already correct when the UI asks for it. Reading the weight is a
 /// property read, not a command sent to the indicator, so there is no round trip to wait on and a
 /// load already sitting on the platform at startup is usable as soon as the first frame arrives.
+///
+/// Faults never reach the caller. A read that times out puts the reader in
+/// <see cref="ScaleState.Stalled"/>; a dropped port puts it in <see cref="ScaleState.Connecting"/>.
+/// Either way the reader recycles the port on its own thread under <see cref="ReconnectPolicy"/>,
+/// and the last good reading stays readable throughout.
 /// </summary>
 public sealed class SerialScale : IDisposable
 {
@@ -16,7 +21,11 @@ public sealed class SerialScale : IDisposable
     private readonly SerialScaleOptions _options;
     private readonly ILogSink _log;
     private readonly StabilityDetector _stability;
+    private readonly ReconnectPolicy _reconnect;
     private readonly byte[] _buffer;
+
+    // Signalled by Stop() so a backoff wait ends immediately instead of running its full delay.
+    private readonly ManualResetEventSlim _wake = new(false);
 
     private Thread? _reader;
     private volatile bool _running;
@@ -32,7 +41,9 @@ public sealed class SerialScale : IDisposable
     /// <param name="protocol">Frame decoder.</param>
     /// <param name="options">Behaviour settings.</param>
     /// <param name="log">Optional log sink.</param>
-    public SerialScale(ISerialPort port, IScaleProtocol protocol, SerialScaleOptions options, ILogSink? log = null)
+    /// <param name="reconnectSeed">Optional jitter seed, for deterministic tests.</param>
+    public SerialScale(ISerialPort port, IScaleProtocol protocol, SerialScaleOptions options,
+        ILogSink? log = null, int? reconnectSeed = null)
     {
         ArgumentNullException.ThrowIfNull(port);
         ArgumentNullException.ThrowIfNull(protocol);
@@ -44,6 +55,7 @@ public sealed class SerialScale : IDisposable
         _options = options.Clone();
         _log = log ?? NullLogSink.Instance;
         _stability = new StabilityDetector(_options);
+        _reconnect = new ReconnectPolicy(_options, reconnectSeed);
         _buffer = new byte[_options.ReadBufferSize];
     }
 
@@ -57,7 +69,8 @@ public sealed class SerialScale : IDisposable
 
     /// <summary>
     /// The latest reading. Always current, never triggers a weighing. <see cref="Weight.HasValue"/>
-    /// is false until the first frame is parsed.
+    /// is false until the first frame is parsed. Survives a stall or a reconnect: the value from
+    /// before the drop stays readable, timestamped so staleness is visible.
     /// </summary>
     public Weight CurrentWeight => _current;
 
@@ -73,7 +86,10 @@ public sealed class SerialScale : IDisposable
     /// <summary>Raised on every connection state transition.</summary>
     public event EventHandler<ScaleStateChangedEventArgs>? StateChanged;
 
-    /// <summary>Opens the port and starts the reader thread. Idempotent.</summary>
+    /// <summary>
+    /// Starts the reader thread. Returns immediately: opening the port happens on the reader thread,
+    /// so a missing or busy COM port cannot block the caller. Idempotent.
+    /// </summary>
     public void Start()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -81,7 +97,8 @@ public sealed class SerialScale : IDisposable
             return;
 
         _running = true;
-        _reader = new Thread(ReadLoop)
+        _wake.Reset();
+        _reader = new Thread(SuperviseLoop)
         {
             IsBackground = true, // never keep the process alive
             Name = $"SerialScale({_port.PortName})",
@@ -96,6 +113,7 @@ public sealed class SerialScale : IDisposable
             return;
 
         _running = false;
+        _wake.Set();   // cut any backoff wait short
         _port.Close(); // unblocks a read parked in the driver
 
         // Bounded join: a stuck reader must not become a stuck caller.
@@ -112,44 +130,77 @@ public sealed class SerialScale : IDisposable
         _disposed = true;
         Stop();
         _port.Dispose();
+        _wake.Dispose();
     }
 
-    private void ReadLoop()
+    /// <summary>Connect, read until something breaks, back off, connect again. Runs until <see cref="Stop"/>.</summary>
+    private void SuperviseLoop()
     {
-        try
+        while (_running)
         {
-            SetState(ScaleState.Connecting);
-            _port.Open();
-            SetState(ScaleState.Connected);
-            _log.Info($"Reading {_protocol.Name} from {_port.PortName}.");
+            string? reason = null;
 
-            while (_running)
+            try
             {
-                int n = _port.Read(_buffer.AsSpan(_length));
-                if (n <= 0)
-                    break; // port closed underneath us
+                SetState(ScaleState.Connecting);
+                _port.Open();
+                _length = 0;
+                _stability.Reset(); // pre-drop readings must not vouch for post-drop ones
+                SetState(ScaleState.Connected);
+                _log.Info($"Connected to {_port.PortName}, reading {_protocol.Name}.");
 
-                _length += n;
-                Drain();
-
-                if (_length == _buffer.Length)
-                {
-                    // A full buffer with nothing parseable is noise, not a frame. Drop it rather
-                    // than wedging the reader.
-                    _log.Warn($"Discarding {_length} unparseable bytes from {_port.PortName}.");
-                    _length = 0;
-                }
+                PumpFrames();
+                reason = "port closed";
             }
+            catch (ScaleStallException ex)
+            {
+                // Port is open, indicator went quiet. Recycle it rather than sitting on a dead stream.
+                SetState(ScaleState.Stalled, ex.Message);
+                _log.Warn($"Stalled: {ex.Message}");
+                reason = "stalled";
+            }
+            catch (Exception ex) when (_running)
+            {
+                _log.Warn($"Read failed on {_port.PortName}: {ex.Message}", ex);
+                reason = ex.Message;
+            }
+
+            SafeClose();
+
+            if (!_running)
+                break;
+
+            var delay = _reconnect.NextDelay();
+            SetState(ScaleState.Connecting, $"{reason}; retry #{_reconnect.Attempt} in {delay.TotalMilliseconds:0} ms");
+            _log.Info($"Reconnecting to {_port.PortName} in {delay.TotalMilliseconds:0} ms (attempt {_reconnect.Attempt}).");
+
+            // Interruptible: Stop() sets the event, so shutdown never waits out the backoff.
+            _wake.Wait(delay);
         }
-        catch (Exception ex) when (_running)
+
+        SafeClose();
+        SetState(ScaleState.Disconnected);
+    }
+
+    /// <summary>Reads and parses until the port stops producing. Throws on stall or device loss.</summary>
+    private void PumpFrames()
+    {
+        while (_running)
         {
-            _log.Error($"Reader for {_port.PortName} stopped.", ex);
-        }
-        finally
-        {
-            _running = false;
-            _port.Close();
-            SetState(ScaleState.Disconnected);
+            int n = _port.Read(_buffer.AsSpan(_length));
+            if (n <= 0)
+                return; // port closed underneath us
+
+            _length += n;
+            Drain();
+
+            if (_length == _buffer.Length)
+            {
+                // A full buffer with nothing parseable is noise, not a frame. Drop it rather
+                // than wedging the reader.
+                _log.Warn($"Discarding {_length} unparseable bytes from {_port.PortName}.");
+                _length = 0;
+            }
         }
     }
 
@@ -165,6 +216,11 @@ public sealed class SerialScale : IDisposable
             {
                 offset += consumed;
                 Publish(_stability.Update(reading, _protocol.ReportsStability));
+
+                // Good frames are the only proof the link works; reset here, not merely on Open().
+                _reconnect.Reset();
+                if (_state != ScaleState.Connected)
+                    SetState(ScaleState.Connected);
                 continue;
             }
 
@@ -195,5 +251,11 @@ public sealed class SerialScale : IDisposable
             return;
         _state = next;
         StateChanged?.Invoke(this, new ScaleStateChangedEventArgs(previous, next, reason));
+    }
+
+    private void SafeClose()
+    {
+        try { _port.Close(); }
+        catch (Exception ex) { _log.Debug($"Close failed on {_port.PortName}: {ex.Message}"); }
     }
 }
