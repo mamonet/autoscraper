@@ -1,0 +1,22 @@
+<!-- demo/demo.csproj -->
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>12.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>SerialScaleMonitor.Demo</RootNamespace>
+    <AssemblyName>demo</AssemblyName>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <!-- Console app; no Windows-only APIs beyond what System.IO.Ports pulls in. -->
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\src\SerialScaleMonitor\SerialScaleMonitor.csproj" />
+  </ItemGroup>
+
+</Project>
