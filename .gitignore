@@ -1,0 +1,27 @@
+# .gitignore
+
+# Build output
+bin/
+obj/
+artifacts/
+TestResults/
+
+# IDE
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Test / coverage
+*.coverage
+*.coveragexml
+coverage*.json
+coverage*.xml
+*.trx
+
+# Misc
+*.log
+.DS_Store
+Thumbs.db
